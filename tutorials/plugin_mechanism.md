@@ -10,6 +10,7 @@
 2. [插件发现与加载机制](#2-插件发现与加载机制)
 3. [四大插件组详解](#3-四大插件组详解)
    - [3.1 Platform Plugins — 平台插件](#31-platform-plugins--平台插件)
+     - [3.1.6 Platform 接口深度解析 ★](#316-platform-接口深度解析不只是元数据)
    - [3.2 General Plugins — 通用插件](#32-general-plugins--通用插件)
    - [3.3 IO Processor Plugins — 输入输出处理插件](#33-io-processor-plugins--输入输出处理插件)
    - [3.4 Stat Logger Plugins — 统计日志插件](#34-stat-logger-plugins--统计日志插件)
@@ -268,6 +269,361 @@ class MyChipPlatform(Platform):
     supported_quantization = ["awq", "fp8"]
     supported_dtypes = [torch.bfloat16, torch.float16]
 ```
+
+#### 3.1.6 Platform 接口深度解析：不只是元数据
+
+> `Platform` 是一个**策略类 (Strategy Pattern)**，除元数据外还包含 40+ 个方法，定义了 vLLM 与硬件交互的**全部行为**。
+> 接口定义在 [vllm/platforms/interface.py](vllm/platforms/interface.py)。
+
+**接口分类一览：**
+
+```
+Platform 基类
+│
+├── 类属性（元数据）         ← 3.1.5 展示的部分
+├── 硬件查询                 ← 获取设备信息
+├── 设备控制                 ← 操作硬件
+├── 算子/后端选择 ★         ← 核心：选 attention、通信、编译后端
+├── 能力查询 ★              ← 告诉上层什么能做、什么不能
+├── 生命周期钩子             ← 介入启动流程
+├── KV Cache / 内存管理      ← 显存操作
+├── 分布式通信               ← 多卡/NIC 拓扑
+└── 请求验证                 ← 校验模型/量化/参数兼容性
+```
+
+---
+
+**① 硬件查询 — 获取设备信息**
+
+这些方法让上层代码无需 `import pynvml` / `import amdsmi` 等厂商 SDK，即可统一获取硬件参数。
+
+```python
+@classmethod
+def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+    """返回设备计算能力 (如 CUDA 的 (8,0) 表示 Ampere A100)"""
+    return None  # 基类默认：无计算能力
+
+@classmethod
+def get_device_name(cls, device_id: int = 0) -> str:
+    """返回设备名称 (如 "NVIDIA A100-SXM4-80GB")"""
+    raise NotImplementedError
+
+@classmethod
+def get_device_total_memory(cls, device_id: int = 0) -> int:
+    """返回设备总内存 (字节)"""
+    raise NotImplementedError
+
+@classmethod
+def get_device_uuid(cls, device_id: int = 0) -> str:
+    """返回设备唯一标识 (如 PCI bus ID)"""
+    raise NotImplementedError
+
+@classmethod
+def num_compute_units(cls, device_id: int = 0) -> int:
+    """返回计算单元数 (NVIDIA SM / AMD CU / Intel EU)"""
+    raise NotImplementedError
+
+@classmethod
+def device_count(cls) -> int:
+    """返回可用设备数量"""
+```
+
+**② 设备控制 — 操作硬件**
+
+```python
+@classmethod
+def set_device(cls, device: torch.device) -> None:
+    """设置当前进程使用的设备 (如 torch.cuda.set_device)"""
+    raise NotImplementedError
+
+@classmethod
+def manual_seed_all(cls, seed: int) -> None:
+    """在所有设备上设置随机种子"""
+    raise NotImplementedError
+
+@classmethod
+def inference_mode(cls):
+    """设备特定的推理模式上下文。
+    GPU 用 torch.inference_mode()，TPU 回退到 torch.no_grad()。
+    """
+    return torch.inference_mode(mode=True)
+
+@classmethod
+def get_current_memory_usage(cls, device=None) -> float:
+    """返回当前内存使用量 (字节)"""
+    raise NotImplementedError
+```
+
+**③ 算子/后端选择 ★ — 决定 vLLM 的运行时行为**
+
+这是 Platform 最核心的部分。不同的硬件平台返回**不同的类/实现**，从而在运行时替换整个算子栈。
+
+```python
+@classmethod
+def get_attn_backend_cls(cls, selected_backend, attn_selector_config,
+                         num_heads=None) -> str:
+    """返回 attention 后端的类路径。
+    CUDA 根据 compute capability 选择 FLASH_ATTN / FLASHINFER / FLASHMLA；
+    ROCm 有自己的一组后端；CPU 可能回退到 TORCH_SDPA。
+    """
+    return ""
+
+@classmethod
+def get_supported_vit_attn_backends(cls) -> list[AttentionBackendEnum]:
+    """返回视觉模型 (ViT) 支持的 attention 后端列表"""
+    return [AttentionBackendEnum.TORCH_SDPA]
+
+@classmethod
+def get_vit_attn_backend(cls, head_size, dtype, backend=None) -> AttentionBackendEnum:
+    """选择视觉模型的 attention 后端"""
+
+@classmethod
+def get_punica_wrapper(cls) -> str:
+    """返回 LoRA Punica 算子的包装器类路径"""
+    raise NotImplementedError
+
+@classmethod
+def get_compile_backend(cls) -> str:
+    """返回 torch.compile 后端 (默认 "inductor").
+    某些平台可能需要自定义编译后端。"""
+    return cls.simple_compile_backend
+
+@classmethod
+def get_pass_manager_cls(cls) -> str:
+    """返回编译 Pass Manager 类路径。
+    控制 torch.compile 的图优化策略。"""
+
+@classmethod
+def get_device_communicator_cls(cls) -> str:
+    """返回设备通信器类路径 (如 NCCL 通信器)。
+    不同平台使用不同的通信库。"""
+
+@classmethod
+def get_static_graph_wrapper_cls(cls) -> str:
+    """返回静态图包装器类路径 (用于 CUDA Graph 等)."""
+
+@classmethod
+def get_default_ir_op_priority(cls, vllm_config) -> IrOpPriorityConfig:
+    """返回 IR 算子的优先级策略 (native vs custom op)."""
+```
+
+**④ 能力查询 ★ — 告诉上层什么能做**
+
+大量 `supports_xxx` / `is_xxx` 方法，让上层代码避免硬编码平台判断。
+
+```python
+@classmethod
+def supports_fp8(cls) -> bool:
+    """是否支持 FP8 数据类型"""
+    return False
+
+@classmethod
+def supports_mx(cls) -> bool:
+    """是否支持 MX (Microscaling) 格式"""
+    return False
+
+@classmethod
+def is_fp8_fnuz(cls) -> bool:
+    """FP8 是否为 FNUZ 格式。
+    AMD MI300 系列使用 FNUZ，其他使用 OCP 标准。"""
+    return False
+
+@classmethod
+def fp8_dtype(cls) -> torch.dtype:
+    """返回平台首选 FP8 dtype (OCP vs FNUZ)"""
+    return torch.float8_e4m3fn
+
+@classmethod
+def use_custom_allreduce(cls) -> bool:
+    """是否使用自定义 allreduce (如 NCCL 自定义 allreduce)"""
+    return False
+
+@classmethod
+def opaque_attention_op(cls) -> bool:
+    """是否将 attention 注册为 opaque 自定义算子"""
+    return False
+
+@classmethod
+def support_hybrid_kv_cache(cls) -> bool:
+    """是否支持混合 KV Cache (如 Mamba + Attention 混合模型)"""
+    return False
+
+@classmethod
+def support_static_graph_mode(cls) -> bool:
+    """是否支持静态图模式 (如 CUDA Graph)"""
+    return False
+
+@classmethod
+def support_deep_gemm(cls) -> bool:
+    """是否支持 DeepGEMM 加速"""
+    return False
+
+@classmethod
+def use_custom_op_collectives(cls) -> bool:
+    """是否使用自定义集合通信算子 (torch.ops.vllm.*)"""
+    return False
+
+@classmethod
+def is_pin_memory_available(cls) -> bool:
+    """是否支持 pinned memory (锁页内存)"""
+    return True  # WSL 下返回 False
+
+@classmethod
+def is_integrated_gpu(cls, device_id: int = 0) -> bool:
+    """是否为集成 GPU (UMA 架构，如 GH200, Jetson Orin)"""
+    return False
+
+@classmethod
+def is_sleep_mode_available(cls) -> bool:
+    """是否支持 GPU Sleep/Wake-up 模式"""
+    return False
+
+@classmethod
+def can_update_inplace(cls) -> bool:
+    """是否允许 inplace 内存更新"""
+    return True
+
+@classmethod
+def use_all_gather(cls) -> bool:
+    """LogitsProcessor 是否使用 allgather 收集 logits"""
+    return True
+```
+
+**⑤ 生命周期钩子 — 介入 vLLM 启动流程**
+
+这些钩子让 Platform 在 vLLM 启动的不同阶段注入逻辑。
+
+```python
+@classmethod
+def import_kernels(cls) -> None:
+    """导入平台专属的 C++ 内核扩展。
+    CUDA 导入 _C_stable_libtorch, _qutlass_C, _moe_C_stable_libtorch；
+    ROCm 导入 ROCm 版本的内核；CPU 可能不导入。
+    """
+    import vllm._C  # noqa
+
+@classmethod
+def import_ir_kernels(cls) -> None:
+    """导入 IR 算子内核实现。
+    OOT 平台必须覆写此方法以导入自己的内核模块。"""
+    import vllm.kernels  # noqa
+
+@classmethod
+def pre_register_and_update(cls, parser=None) -> None:
+    """在 VllmConfig 初始化和 CLI 参数解析之前调用。
+    OOT 平台可在此动态注册量化配置等。"""
+
+@classmethod
+def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
+    """在 CLI 参数解析后，对 VllmConfig 应用平台默认值。
+    例如：根据启用的特性打开 custom_ops。"""
+
+@classmethod
+def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+    """校验并修正配置。
+    可抛出异常表示不兼容，或静默修改配置使其兼容。"""
+
+@classmethod
+def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
+    """注册平台自定义的 KV Cache 规格。"""
+
+@classmethod
+def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
+    """确保 block_size 与 attention 后端兼容。
+    对混合模型 (hybrid)，还需对齐 mamba page size。"""
+```
+
+**⑥ KV Cache / 内存管理 — 显存操作**
+
+```python
+@classmethod
+def insert_blocks_to_device(cls, blocks, device) -> None:
+    """将 KV Cache blocks 插入到设备内存。"""
+
+@classmethod
+def swap_out_blocks_to_host(cls, blocks, device) -> None:
+    """将 KV Cache blocks 换出到主机内存。"""
+
+@classmethod
+def get_lora_vocab_padding_size(cls) -> int:
+    """LoRA 词表 logits 需要的 padding 大小 (默认 256)"""
+    return 256
+
+@classmethod
+def get_infinity_values(cls, dtype) -> tuple[float, float]:
+    """返回平台特定的 (-inf, inf) 值"""
+    return float("-inf"), float("inf")
+```
+
+**⑦ 分布式通信 — 多卡拓扑**
+
+```python
+@classmethod
+def stateless_init_device_torch_dist_pg(cls, backend, prefix_store,
+                                         group_rank, group_size,
+                                         timeout) -> ProcessGroup:
+    """初始化平台特定的 torch 分布式进程组。"""
+    raise NotImplementedError
+
+@classmethod
+def get_all_gpu_pci_bus_ids(cls) -> dict[int, str]:
+    """返回设备索引到 PCI bus ID 的映射。
+    用于 VLLM_GPU_NIC_PCIE_MAPPING (RDMA NIC 选择)。"""
+
+@classmethod
+def is_fully_connected(cls, device_ids: list[int]) -> bool:
+    """检查设备之间是否全互联。"""
+
+@classmethod
+def get_nixl_supported_devices(cls) -> dict[str, tuple[str, ...]]:
+    """返回 nixl (跨节点 KV Cache 传输) 支持的设备。"""
+
+@classmethod
+def get_nixl_memory_type(cls) -> str | None:
+    """返回 nixl 内存类型。"""
+```
+
+**⑧ 请求/模型验证 — 兼容性检查**
+
+```python
+@classmethod
+def verify_model_arch(cls, model_arch: str) -> None:
+    """验证当前平台是否支持指定模型架构。
+    不支持可抛 Error 或 Warning。"""
+
+@classmethod
+def verify_quantization(cls, quant: str) -> None:
+    """验证当前平台是否支持指定量化方案。"""
+
+@classmethod
+def validate_request(cls, processed_inputs, params) -> None:
+    """验证请求参数在当前平台上是否合法。"""
+
+@classmethod
+def check_max_model_len(cls, max_model_len: int) -> int:
+    """检查/修正最大模型长度。"""
+
+@classmethod
+def check_if_supports_dtype(cls, dtype: torch.dtype):
+    """检查是否支持指定的数据类型。"""
+```
+
+---
+
+**总结：厂商实现 Platform 子类时，实际在做的事**
+
+| 类别 | 必须覆写 | 强烈建议 | 按需 |
+|------|----------|----------|------|
+| 元数据（类属性） | ✅ | | |
+| 硬件查询 | `get_device_name` `get_device_total_memory` | `get_device_capability` `num_compute_units` | `get_device_uuid` |
+| 设备控制 | `set_device` `manual_seed_all` | | `inference_mode` |
+| 算子/后端选择 | `get_attn_backend_cls` | `get_punica_wrapper` `get_device_communicator_cls` | `get_compile_backend` `get_pass_manager_cls` |
+| 能力查询 | | `supports_fp8` `support_hybrid_kv_cache` | `is_fp8_fnuz` `is_integrated_gpu` 等 |
+| 生命周期钩子 | `import_kernels` `import_ir_kernels` | `check_and_update_config` | `pre_register_and_update` |
+| KV Cache/内存 | | `insert_blocks_to_device` `swap_out_blocks_to_host` | |
+| 分布式通信 | `stateless_init_device_torch_dist_pg` | `is_fully_connected` | `get_nixl_supported_devices` |
+
+> **一句话**: Platform 不只是"我是谁"（元数据），更定义了 vLLM **在这个硬件上怎么做所有事**（策略）。它让 vLLM 核心代码中零 `if cuda` / `if rocm` 分支，所有差异通过多态调度。
 
 ---
 
